@@ -1,0 +1,453 @@
+--- a/build.gradle
++++ b/build.gradle
+@@ -64,7 +64,7 @@
+     appId = "io.github.posn973.stickplayer"
+     versionCode = 3070200
+     vlcMajorVersion = project.hasProperty('forceVlc4') && project.getProperty('forceVlc4') ? 4 : 3
+-    versionName = vlcMajorVersion == 3 ? '3.7.2' : '4.0.0-preview - ' + versionCode
++    versionName = vlcMajorVersion == 3 ? '1.0.2' : '4.0.0-preview - ' + versionCode
+     remoteAccessVersion = '0.24.0'
+     libvlcVersion = vlcMajorVersion == 3 ? '3.7.7' :'4.0.0-eap29'
+     medialibraryVersion = (vlcMajorVersion == 3 ? '0.13.24' : '0.13.22-vlc4')
+--- a/application/vlc-android/AndroidManifest.xml
++++ b/application/vlc-android/AndroidManifest.xml
+@@ -4,6 +4,8 @@
+ 
+     <uses-sdk tools:overrideLibrary="com.jraska.livedata.ktx, com.jraska.livedata, tools.fastlane.screengrab, android_libs.ub_uiautomator, androidx.car.app, androidx.annotation.experimental"/>
+ 
++    <!-- Stick Player: 自動更新で最新版をインストールするため -->
++    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+     <uses-permission
+         android:name="android.permission.READ_LOGS"
+--- a/application/television/src/main/java/org/videolan/television/ui/MainTvActivity.kt
++++ b/application/television/src/main/java/org/videolan/television/ui/MainTvActivity.kt
+@@ -81,6 +81,7 @@
+         progressBar = findViewById(R.id.tv_main_progress)
+         lifecycleScope.launch {
+             AutoUpdate.clean(this@MainTvActivity.application)
++            org.videolan.vlc.util.StickUpdater.checkOnStartup(this@MainTvActivity) // Stick Player: 起動時に最新版を確認
+             if (!Settings.getInstance(this@MainTvActivity).getBoolean(KEY_SHOW_UPDATE, true)) return@launch
+             AutoUpdate.checkUpdate(this@MainTvActivity.application) {url, date ->
+                 val updateDialog = UpdateDialog().apply {
+--- a/application/vlc-android/res/xml/preferences.xml
++++ b/application/vlc-android/res/xml/preferences.xml
+@@ -3,6 +3,14 @@
+                                       xmlns:app="http://schemas.android.com/apk/res-auto"
+                                       android:title="@string/preferences">
+ 
++
++    <!-- Stick Player: 最新版の確認 -->
++    <PreferenceCategory android:title="Stick Player">
++        <Preference
++                android:key="stick_update_check"
++                android:summary="@string/stick_update_check_summary"
++                android:title="@string/stick_update_check"/>
++    </PreferenceCategory>
+     <PreferenceCategory android:title="@string/medialibrary">
+         <PreferenceScreen
+                 android:key="directories"
+--- a/application/television/src/main/java/org/videolan/television/ui/preferences/PreferencesFragment.kt
++++ b/application/television/src/main/java/org/videolan/television/ui/preferences/PreferencesFragment.kt
+@@ -96,6 +96,11 @@
+     override fun onPreferenceTreeClick(preference: Preference): Boolean {
+         val context = activity ?: return false
+         return when (preference.key) {
++            "stick_update_check" -> {
++                // Stick Player: 最新版の確認
++                org.videolan.vlc.util.StickUpdater.checkManually(context as FragmentActivity)
++                true
++            }
+             "directories" -> {
+                 if (Medialibrary.getInstance().isWorking) {
+                     Toast.makeText(
+--- a/application/vlc-android/src/org/videolan/vlc/gui/preferences/PreferencesFragment.kt
++++ b/application/vlc-android/src/org/videolan/vlc/gui/preferences/PreferencesFragment.kt
+@@ -148,6 +148,11 @@
+ 
+     override fun onPreferenceTreeClick(preference: Preference): Boolean {
+         when (preference.key) {
++            "stick_update_check" -> {
++                // Stick Player: 最新版の確認
++                org.videolan.vlc.util.StickUpdater.checkManually(requireActivity())
++                return true
++            }
+             "directories" -> {
+                 if (Medialibrary.getInstance().isWorking) {
+                     UiTools.snacker(requireActivity(), getString(R.string.settings_ml_block_scan))
+--- a/application/resources/src/main/res/values/strings.xml
++++ b/application/resources/src/main/res/values/strings.xml
+@@ -1464,4 +1464,6 @@
+     <string name="prefetch_log_export_summary">If the logs could not be saved to Download, copies them from the app folder to Download/StickPlayer</string>
+     <string name="prefetch_log_exported">Exported %d log files to Download/StickPlayer</string>
+     <string name="prefetch_log_export_none">No logs to export (check the Download/StickPlayer folder)</string>
++    <string name="stick_update_check">Check for the latest version</string>
++    <string name="stick_update_check_summary">Stick Player also checks automatically at startup</string>
+ </resources>
+--- a/application/resources/src/main/res/values-ja/strings.xml
++++ b/application/resources/src/main/res/values-ja/strings.xml
+@@ -1427,4 +1427,6 @@
+     <string name="prefetch_log_export_summary">Download に保存できなかったログを、アプリ専用フォルダから Download/StickPlayer にコピーします（LocalSend などで送れるようになります）</string>
+     <string name="prefetch_log_exported">%d 件のログを Download/StickPlayer に書き出しました</string>
+     <string name="prefetch_log_export_none">書き出すログはありません（Download/StickPlayer を確認してください）</string>
++    <string name="stick_update_check">最新版の確認</string>
++    <string name="stick_update_check_summary">Stick Player の最新版があるか確認します（起動時にも自動で確認します）</string>
+     </resources>
+--- a/application/vlc-android/src/org/videolan/vlc/media/StickPlaybackLog.kt
++++ b/application/vlc-android/src/org/videolan/vlc/media/StickPlaybackLog.kt
+@@ -95,6 +95,9 @@
+ 
+             log("=== Stick Player 再生ログ ${SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.US).format(Date())} ===")
+             log("ファイル：$name")
++            log("アプリ：Stick Player " + try {
++                context.packageManager.getPackageInfo(context.packageName, 0).versionName
++            } catch (e: Exception) { "?" })
+             log("場所：${uri?.scheme ?: "?"}://${uri?.host ?: ""}")
+             job = scope.launch {
+                 while (isActive) {
+--- /dev/null
++++ b/application/vlc-android/src/org/videolan/vlc/util/StickUpdater.kt
+@@ -0,0 +1,343 @@
++package org.videolan.vlc.util
++
++import android.app.AlertDialog
++import android.content.ActivityNotFoundException
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.util.Log
++import android.widget.Toast
++import androidx.fragment.app.FragmentActivity
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.LifecycleEventObserver
++import androidx.lifecycle.LifecycleOwner
++import androidx.lifecycle.lifecycleScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import org.json.JSONObject
++import org.videolan.vlc.getUpdateUri
++import java.io.File
++import java.io.FileInputStream
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++import java.security.MessageDigest
++import java.util.Locale
++
++/**
++ * Stick Player: 自動更新
++ *
++ * - 起動のたびに（MainTvActivity）、GitHub の最新リリースの version.json を読む
++ * - インストール中の apk の SHA-256 と、最新版の SHA-256 を比べ、違えば「最新版があります」
++ * - 「今すぐ更新」：apk をダウンロード → SHA-256 と大きさを確認 → Android のインストール画面
++ * - 「後で更新」：何もしない（次の起動でもう一度お知らせ）
++ * - 設定画面の「最新版の確認」：1分に1回まで（続けて押した時は、さきほどの結果を出す）
++ * - 再生中は出さない（一覧の画面に戻った時＝画面が前に出た時に出す）
++ */
++object StickUpdater {
++    private const val TAG = "StickUpdater"
++    const val VERSION_URL = "https://github.com/Posn973/StickPlayer/releases/latest/download/version.json"
++    private const val STARTUP_DELAY_MS = 5_000L
++    private const val MANUAL_INTERVAL_MS = 60_000L
++    private const val PREFS = "stick_updater"
++
++    private const val FAILED = -1
++    private const val LATEST = 0
++    private const val NEWER = 1
++
++    class Release(
++        val version: String,
++        val apkUrl: String,
++        val sha256: String,
++        val size: Long,
++        val notes: String
++    )
++
++    private var lastManualMs = 0L
++    private var lastManualRelease: Release? = null  // null = 最新版だった
++    @Volatile private var busy = false
++
++    /** インストール中の版（例：1.0.2） */
++    fun currentVersion(context: Context): String = try {
++        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
++    } catch (e: Exception) {
++        "?"
++    }
++
++    /** 起動時の確認（MainTvActivity の onCreate から）。エラーや最新版の時は何も出さない */
++    fun checkOnStartup(activity: FragmentActivity) {
++        val appContext = activity.applicationContext
++        activity.lifecycleScope.launch {
++            delay(STARTUP_DELAY_MS)
++            val (state, rel) = withContext(Dispatchers.IO) { fetch(appContext) }
++            if (state == NEWER && rel != null) showWhenResumed(activity) { offer(activity, rel) }
++        }
++    }
++
++    /** 設定画面の「最新版の確認」から */
++    fun checkManually(activity: FragmentActivity) {
++        if (busy) return
++        val now = System.currentTimeMillis()
++        if (lastManualMs != 0L && now - lastManualMs < MANUAL_INTERVAL_MS) {
++            val rel = lastManualRelease
++            if (rel != null) offer(activity, rel)
++            else info(activity, "最新版の確認",
++                "さきほど確認しました。\n今の版（${currentVersion(activity)}）が最新版です。")
++            return
++        }
++        busy = true
++        Toast.makeText(activity, "最新版を確認しています…", Toast.LENGTH_SHORT).show()
++        val appContext = activity.applicationContext
++        activity.lifecycleScope.launch {
++            val (state, rel) = withContext(Dispatchers.IO) { fetch(appContext) }
++            busy = false
++            when {
++                state == FAILED || rel == null -> info(activity, "最新版の確認",
++                    "確認できませんでした。\nインターネットの接続を確かめてから、もう一度お試しください。")
++                state == LATEST -> {
++                    lastManualMs = now
++                    lastManualRelease = null
++                    info(activity, "最新版の確認", "今の版（${currentVersion(activity)}）が最新版です。")
++                }
++                else -> {
++                    lastManualMs = now
++                    lastManualRelease = rel
++                    offer(activity, rel)
++                }
++            }
++        }
++    }
++
++    // ------------------------------------------------------------ 確認
++
++    private fun fetch(context: Context): Pair<Int, Release?> = try {
++        val o = JSONObject(httpGet(VERSION_URL))
++        val rel = Release(
++            o.getString("version"),
++            o.getString("apk"),
++            o.getString("sha256").trim().lowercase(Locale.US),
++            o.optLong("size", -1L),
++            o.optString("notes", "")
++        )
++        val mine = installedSha256(context)
++        Log.i(TAG, "latest ${rel.version} ${rel.sha256}, installed $mine")
++        Pair(if (mine != null && mine == rel.sha256) LATEST else NEWER, rel)
++    } catch (e: Exception) {
++        Log.w(TAG, "update check failed", e)
++        Pair(FAILED, null)
++    }
++
++    private fun httpGet(url: String): String {
++        val c = URL(url).openConnection() as HttpURLConnection
++        c.connectTimeout = 10_000
++        c.readTimeout = 10_000
++        c.instanceFollowRedirects = true
++        try {
++            if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP ${c.responseCode}")
++            return c.inputStream.bufferedReader().use { it.readText() }
++        } finally {
++            c.disconnect()
++        }
++    }
++
++    /** インストール中の apk の SHA-256（大きさと更新日時が同じ間は、前に計算した値を使う） */
++    private fun installedSha256(context: Context): String? = try {
++        val apk = File(context.applicationInfo.sourceDir)
++        val key = "${apk.length()}:${apk.lastModified()}"
++        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val cached = prefs.getString("apk_hash", null)
++        if (cached != null && prefs.getString("apk_key", null) == key) cached
++        else {
++            val md = MessageDigest.getInstance("SHA-256")
++            FileInputStream(apk).use { input ->
++                val buf = ByteArray(1 shl 20)
++                while (true) {
++                    val n = input.read(buf)
++                    if (n < 0) break
++                    md.update(buf, 0, n)
++                }
++            }
++            val hex = toHex(md.digest())
++            prefs.edit().putString("apk_key", key).putString("apk_hash", hex).apply()
++            hex
++        }
++    } catch (e: Exception) {
++        Log.w(TAG, "cannot hash installed apk", e)
++        null
++    }
++
++    private fun toHex(bytes: ByteArray): String {
++        val sb = StringBuilder(bytes.size * 2)
++        for (b in bytes) sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xff))
++        return sb.toString()
++    }
++
++    // ------------------------------------------------------------ 画面
++
++    /** 画面が前に出ている時（または次に前に出た時）に実行する。再生中は一覧の画面が後ろにあるので出ない */
++    private fun showWhenResumed(activity: FragmentActivity, block: () -> Unit) {
++        activity.lifecycle.addObserver(object : LifecycleEventObserver {
++            override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
++                if (event == Lifecycle.Event.ON_RESUME) {
++                    source.lifecycle.removeObserver(this)
++                    block()
++                } else if (event == Lifecycle.Event.ON_DESTROY) {
++                    source.lifecycle.removeObserver(this)
++                }
++            }
++        })
++    }
++
++    private fun info(activity: FragmentActivity, title: String, message: String) {
++        if (activity.isFinishing) return
++        AlertDialog.Builder(activity)
++            .setTitle(title)
++            .setMessage(message)
++            .setPositiveButton("OK", null)
++            .show()
++    }
++
++    private fun offer(activity: FragmentActivity, rel: Release) {
++        if (activity.isFinishing) return
++        val msg = StringBuilder()
++            .append("今の版：").append(currentVersion(activity)).append('\n')
++            .append("最新版：").append(rel.version)
++        if (rel.size > 0) msg.append(String.format(Locale.US, "（%.1f MB）", rel.size / 1048576.0))
++        if (rel.notes.isNotBlank()) msg.append("\n\n").append(rel.notes.trim())
++        AlertDialog.Builder(activity)
++            .setTitle("最新版があります")
++            .setMessage(msg.toString())
++            .setPositiveButton("今すぐ更新") { _, _ -> startUpdate(activity, rel) }
++            .setNegativeButton("後で更新", null)
++            .show()
++    }
++
++    // ------------------------------------------------------------ 更新
++
++    private fun startUpdate(activity: FragmentActivity, rel: Release) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
++            && !activity.packageManager.canRequestPackageInstalls()) {
++            AlertDialog.Builder(activity)
++                .setTitle("インストールの許可が必要です")
++                .setMessage("最初の1回だけ、Stick Player にアプリのインストールを許可してください。\n\n" +
++                    "Fire TV：設定 → マイFire TV → 開発者オプション → 不明なアプリのインストール → Stick Player をオン\n\n" +
++                    "許可したら、もう一度「今すぐ更新」を選んでください。")
++                .setPositiveButton("設定を開く") { _, _ -> openInstallSettings(activity) }
++                .setNegativeButton("閉じる", null)
++                .show()
++            return
++        }
++        val progress = AlertDialog.Builder(activity)
++            .setTitle("最新版（${rel.version}）をダウンロードしています")
++            .setMessage("0%")
++            .setCancelable(false)
++            .setNegativeButton("中止", null)
++            .create()
++        val appContext = activity.applicationContext
++        val job = activity.lifecycleScope.launch {
++            val file = withContext(Dispatchers.IO) {
++                download(appContext, rel) { pct -> activity.runOnUiThread { progress.setMessage("$pct%") } }
++            }
++            progress.dismiss()
++            if (file == null) info(activity, "更新できませんでした",
++                "ダウンロードできなかったか、ファイルが正しくありません（ハッシュが一致しません）。\n今の版のまま使えます。")
++            else install(activity)
++        }
++        progress.setOnShowListener {
++            progress.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
++                job.cancel()
++                progress.dismiss()
++            }
++        }
++        progress.show()
++    }
++
++    /** cacheDir/update.apk にダウンロード（VLC の FileProvider がこの名前をインストール画面に渡す） */
++    private suspend fun download(context: Context, rel: Release, onProgress: (Int) -> Unit): File? {
++        val part = File(context.cacheDir, "update.apk.part")
++        val dest = File(context.cacheDir, "update.apk")
++        try {
++            val c = URL(rel.apkUrl).openConnection() as HttpURLConnection
++            c.connectTimeout = 15_000
++            c.readTimeout = 30_000
++            c.instanceFollowRedirects = true
++            try {
++                if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP ${c.responseCode}")
++                val total = if (rel.size > 0) rel.size else c.contentLengthLong
++                val md = MessageDigest.getInstance("SHA-256")
++                var done = 0L
++                var lastPct = -1
++                c.inputStream.use { input ->
++                    part.outputStream().use { out ->
++                        val buf = ByteArray(256 * 1024)
++                        while (true) {
++                            if (!currentCoroutineContext().isActive) return null
++                            val n = input.read(buf)
++                            if (n < 0) break
++                            out.write(buf, 0, n)
++                            md.update(buf, 0, n)
++                            done += n
++                            if (total > 0) {
++                                val pct = (done * 100 / total).toInt()
++                                if (pct != lastPct) {
++                                    lastPct = pct
++                                    onProgress(pct)
++                                }
++                            }
++                        }
++                    }
++                }
++                val hex = toHex(md.digest())
++                if (hex != rel.sha256 || (rel.size > 0 && done != rel.size)) {
++                    Log.w(TAG, "hash mismatch: $hex (expected ${rel.sha256}), size $done")
++                    part.delete()
++                    return null
++                }
++                dest.delete()
++                if (!part.renameTo(dest)) return null
++                return dest
++            } finally {
++                c.disconnect()
++            }
++        } catch (e: Exception) {
++            Log.w(TAG, "download failed", e)
++            part.delete()
++            return null
++        }
++    }
++
++    private fun install(activity: FragmentActivity) {
++        val intent = Intent(Intent.ACTION_VIEW)
++            .setDataAndType(getUpdateUri(), "application/vnd.android.package-archive")
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
++        try {
++            activity.startActivity(intent)
++        } catch (e: ActivityNotFoundException) {
++            Log.w(TAG, "no installer", e)
++            info(activity, "更新できませんでした", "インストール画面を開けませんでした。")
++        }
++    }
++
++    private fun openInstallSettings(activity: FragmentActivity) {
++        val intents = listOf(
++            Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
++                Uri.parse("package:" + activity.packageName)),
++            Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
++            Intent(android.provider.Settings.ACTION_SETTINGS)
++        )
++        for (i in intents) {
++            try {
++                activity.startActivity(i)
++                return
++            } catch (e: Exception) {
++                // 次の画面を試す
++            }
++        }
++        Toast.makeText(activity, "設定の画面を開けませんでした", Toast.LENGTH_LONG).show()
++    }
++}

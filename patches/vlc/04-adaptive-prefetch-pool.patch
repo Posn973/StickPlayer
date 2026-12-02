@@ -1,0 +1,648 @@
+diff --git a/modules/stream_filter/prefetch.c b/modules/stream_filter/prefetch.c
+index d069069..e5bc711 100644
+--- a/modules/stream_filter/prefetch.c
++++ b/modules/stream_filter/prefetch.c
+@@ -23,8 +23,11 @@
+ #endif
+ 
+ #include <assert.h>
++#include <stdarg.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -34,6 +37,13 @@
+ #include <vlc_stream.h>
+ #include <vlc_fs.h>
+ #include <vlc_interrupt.h>
++#include <vlc_url.h>
++
++/* Media rate is averaged over the last POOL_RATE_SLOTS ticks (about 30 s) */
++#define POOL_RATE_SLOTS         60
++#define POOL_RATE_MIN_TIME      (5 * CLOCK_FREQ)  /* needed before use */
++#define POOL_JUMP               (2u << 20)        /* bigger moves = seek */
++#define POOL_TARGET_MAX         600.              /* s, sanity limit */
+ 
+ struct stream_sys_t
+ {
+@@ -61,8 +71,186 @@ struct stream_sys_t
+     char        *buffer;
+     size_t       read_size;
+     size_t       seek_threshold;
++
++    /* Stick Player: adaptive prefetch pool */
++    struct
++    {
++        bool     enabled;
++        bool     filling;      /* hysteresis: currently reading ahead */
++        bool     stalled;      /* downstream had to wait for data */
++        double   target_s;     /* wanted amount of unread data (seconds) */
++        double   min_s;
++        double   rate;         /* playback consumption, bytes/s (EMA) */
++        double   dl_rate;      /* network read speed, bytes/s (EMA) */
++        unsigned rate_samples;  /* 1 when the rate below is usable */
++        /* playback consumption over a sliding window (改善1) */
++        uint64_t win_bytes[POOL_RATE_SLOTS];
++        mtime_t  win_time[POOL_RATE_SLOTS];
++        unsigned win_pos;
++        uint64_t win_sum_bytes;
++        mtime_t  win_sum_time;
++        uint64_t consumed;     /* bytes handed downstream since last tick */
++        uint64_t dl_bytes;     /* bytes read upstream since last tick */
++        mtime_t  dl_time;      /* time spent reading upstream since tick */
++        mtime_t  last_tick;
++        mtime_t  last_log;
++        mtime_t  last_up;
++        mtime_t  last_down;
++        mtime_t  good_since;
++        mtime_t  seek_time;
++
++        /* diagnostic log file (Stick Player) */
++        FILE    *log;
++        mtime_t  open_time;
++        mtime_t  stall_start;
++        bool     stall_in_grace;
++        unsigned stalls;
++        mtime_t  stall_total;
++    } pool;
+ };
+ 
++/* Before the consumption rate is known, do not read ahead more than this
++ * (avoids filling a huge pool while e.g. thumbnailing). */
++#define POOL_UNKNOWN_RATE_LIMIT (16u << 20)
++#define POOL_TICK               (CLOCK_FREQ / 2)
++#define POOL_LOG_INTERVAL       (5 * CLOCK_FREQ)
++#define POOL_UP_INTERVAL        (10 * CLOCK_FREQ)
++#define POOL_DOWN_INTERVAL      (60 * CLOCK_FREQ)
++#define POOL_SEEK_GRACE         (5 * CLOCK_FREQ)
++#define POOL_STALL_LOG_MIN      (CLOCK_FREQ * 3 / 10)
++#define POOL_LOG_KEEP           20
++
++/* Write one line to the diagnostic log (lock held, or no other thread) */
++static void PoolLog(stream_t *stream, const char *fmt, ...)
++{
++    stream_sys_t *sys = stream->p_sys;
++    if (sys->pool.log == NULL)
++        return;
++
++    time_t now = time(NULL);
++    struct tm tm;
++    char ts[16];
++    localtime_r(&now, &tm);
++    strftime(ts, sizeof (ts), "%H:%M:%S", &tm);
++    fprintf(sys->pool.log, "%s  ", ts);
++
++    va_list ap;
++    va_start(ap, fmt);
++    vfprintf(sys->pool.log, fmt, ap);
++    va_end(ap);
++    fputc('\n', sys->pool.log);
++    fflush(sys->pool.log);
++}
++
++static int PoolLogCmp(const void *a, const void *b)
++{
++    return strcmp(*(char *const *)a, *(char *const *)b);
++}
++
++/* Keep only the newest POOL_LOG_KEEP - 1 log files (before adding one) */
++static void PoolLogRotate(const char *dir)
++{
++    DIR *d = vlc_opendir(dir);
++    if (d == NULL)
++        return;
++
++    char *names[256];
++    size_t count = 0;
++    const char *ent;
++    while ((ent = vlc_readdir(d)) != NULL && count < 256)
++    {
++        size_t len = strlen(ent);
++        if (strncmp(ent, "prefetch_", 9) == 0 && len > 4
++         && strcmp(ent + len - 4, ".txt") == 0)
++        {
++            names[count] = strdup(ent);
++            if (names[count] != NULL)
++                count++;
++        }
++    }
++    closedir(d);
++
++    qsort(names, count, sizeof (names[0]), PoolLogCmp);
++    for (size_t i = 0; i < count; i++)
++    {
++        if (count - i >= POOL_LOG_KEEP)
++        {   /* names start with the date, so the oldest come first */
++            char *path;
++            if (asprintf(&path, "%s/%s", dir, names[i]) >= 0)
++            {
++                vlc_unlink(path);
++                free(path);
++            }
++        }
++        free(names[i]);
++    }
++}
++
++static void PoolLogOpen(stream_t *stream, const char *dir)
++{
++    stream_sys_t *sys = stream->p_sys;
++
++    vlc_mkdir(dir, 0777);
++    PoolLogRotate(dir);
++
++    /* Media file name, from the URL */
++    char *name = NULL;
++    if (stream->psz_url != NULL)
++    {
++        const char *base = strrchr(stream->psz_url, '/');
++        name = vlc_uri_decode_duplicate(base != NULL ? base + 1
++                                                     : stream->psz_url);
++    }
++    if (name == NULL)
++        name = strdup("unknown");
++    if (name == NULL)
++        return;
++    for (char *c = name; *c != '\0'; c++)
++        if ((unsigned char)*c < 0x20 || strchr("\\/:*?\"<>|", *c) != NULL)
++            *c = '_';
++    size_t len = strlen(name);
++    if (len > 80)
++    {   /* cut on a UTF-8 character boundary */
++        len = 80;
++        while (len > 0 && ((unsigned char)name[len] & 0xC0) == 0x80)
++            len--;
++        name[len] = '\0';
++    }
++
++    time_t now = time(NULL);
++    struct tm tm;
++    char date[32];
++    localtime_r(&now, &tm);
++    strftime(date, sizeof (date), "%Y%m%d_%H%M%S", &tm);
++
++    char *path;
++    if (asprintf(&path, "%s/prefetch_%s_%s.txt", dir, date, name) < 0)
++    {
++        free(name);
++        return;
++    }
++    sys->pool.log = vlc_fopen(path, "a");
++    if (sys->pool.log == NULL)
++        msg_Warn(stream, "cannot create log file %s", path);
++    free(path);
++
++    strftime(date, sizeof (date), "%Y/%m/%d %H:%M:%S", &tm);
++    PoolLog(stream, "=== Stick Player 先読みログ %s ===", date);
++    PoolLog(stream, "ファイル：%s", name);
++    if (sys->size != (uint64_t)-1)
++        PoolLog(stream, "サイズ：%.1f MB", sys->size / 1048576.);
++    PoolLog(stream, "ネットワークキャッシュ値：%"PRId64" ms",
++            sys->pts_delay / 1000);
++    if (sys->pool.enabled)
++        PoolLog(stream, "先読みプール：自動調整 ON（上限 %zu MB、"
++                "目標 初期%.0f秒・下限%.0f秒）",
++                sys->buffer_size >> 20, sys->pool.target_s, sys->pool.min_s);
++    else
++        PoolLog(stream, "先読みプール：自動調整 OFF（固定 %zu MB）",
++                sys->buffer_size >> 20);
++    free(name);
++}
++
+ static ssize_t ThreadRead(stream_t *stream, void *buf, size_t length)
+ {
+     stream_sys_t *sys = stream->p_sys;
+@@ -70,12 +258,192 @@ static ssize_t ThreadRead(stream_t *stream, void *buf, size_t length)
+     vlc_mutex_unlock(&sys->lock);
+     assert(length > 0);
+ 
++    mtime_t start = mdate();
+     ssize_t val = vlc_stream_ReadPartial(stream->p_source, buf, length);
++    mtime_t elapsed = mdate() - start;
+ 
+     vlc_mutex_lock(&sys->lock);
++    if (val > 0)
++    {
++        sys->pool.dl_bytes += val;
++        sys->pool.dl_time += elapsed;
++    }
+     return val;
+ }
+ 
++/* Amount of data buffered ahead of the downstream read position */
++static size_t PoolUnread(const stream_sys_t *sys)
++{
++    if (sys->stream_offset < sys->buffer_offset)
++        return 0;
++    uint64_t end = sys->buffer_offset + sys->buffer_length;
++    if (sys->stream_offset >= end)
++        return 0;
++    return end - sys->stream_offset;
++}
++
++/* How many unread bytes the pool should hold right now */
++static size_t PoolTargetBytes(const stream_sys_t *sys)
++{
++    if (!sys->pool.enabled)
++        return sys->buffer_size;
++
++    double bytes;
++    if (sys->pool.rate_samples == 0 || sys->pool.rate <= 0.)
++        bytes = POOL_UNKNOWN_RATE_LIMIT;
++    else
++        bytes = sys->pool.target_s * sys->pool.rate;
++
++    if (bytes < sys->read_size)
++        bytes = sys->read_size;
++    if (bytes > sys->buffer_size)
++        bytes = sys->buffer_size;
++    return bytes;
++}
++
++/* Called with the lock held, at least every POOL_TICK */
++static void PoolTick(stream_t *stream, bool paused)
++{
++    stream_sys_t *sys = stream->p_sys;
++    mtime_t now = mdate();
++    mtime_t dt = now - sys->pool.last_tick;
++
++    if (dt < POOL_TICK)
++        return;
++
++    /* Network speed: only measured while actually reading */
++    if (sys->pool.dl_time > CLOCK_FREQ / 20 && sys->pool.dl_bytes > 0)
++    {
++        double inst = (double)sys->pool.dl_bytes * CLOCK_FREQ
++                      / sys->pool.dl_time;
++        sys->pool.dl_rate = sys->pool.dl_rate > 0.
++                          ? sys->pool.dl_rate * 0.7 + inst * 0.3 : inst;
++        sys->pool.dl_bytes = 0;
++        sys->pool.dl_time = 0;
++    }
++
++    /* Playback consumption: not while paused or right after a seek */
++    bool after_seek = now - sys->pool.seek_time < POOL_SEEK_GRACE;
++    if (!paused && !after_seek && !sys->pool.stalled)
++    {   /* sliding window: replace the oldest slot */
++        unsigned i = sys->pool.win_pos;
++        sys->pool.win_sum_bytes -= sys->pool.win_bytes[i];
++        sys->pool.win_sum_time -= sys->pool.win_time[i];
++        sys->pool.win_bytes[i] = sys->pool.consumed;
++        sys->pool.win_time[i] = dt;
++        sys->pool.win_sum_bytes += sys->pool.consumed;
++        sys->pool.win_sum_time += dt;
++        sys->pool.win_pos = (i + 1) % POOL_RATE_SLOTS;
++
++        if (sys->pool.win_sum_time >= POOL_RATE_MIN_TIME
++         && sys->pool.win_sum_bytes > 0)
++        {
++            sys->pool.rate = (double)sys->pool.win_sum_bytes * CLOCK_FREQ
++                           / sys->pool.win_sum_time;
++            sys->pool.rate_samples = 1;
++        }
++    }
++    sys->pool.consumed = 0;
++    sys->pool.last_tick = now;
++
++    bool known = sys->pool.rate_samples != 0 && sys->pool.rate > 0.;
++    double rate = sys->pool.rate;
++    double dl = sys->pool.dl_rate;
++    size_t unread = PoolUnread(sys);
++    double level_s = known ? (double)unread / rate : 0.;
++
++    /* The pool size (MB) is the real limit: the target in seconds is not
++     * clamped to it, so that a changing rate estimate does not move the
++     * target back and forth (改善2). */
++    double cap_s = known ? (double)sys->buffer_size / rate : 0.;
++    double eff_s = known && sys->pool.target_s > cap_s ? cap_s
++                                                       : sys->pool.target_s;
++
++    if (sys->pool.enabled && known)
++    {
++        double old = sys->pool.target_s;
++        const char *why = NULL;
++        bool can_grow = sys->pool.target_s < cap_s
++                     && sys->pool.target_s < POOL_TARGET_MAX;
++
++        if (sys->pool.stalled && !after_seek && !sys->eof)
++        {   /* Ran dry while playing: grow quickly */
++            if (can_grow)
++            {
++                sys->pool.target_s *= 2.;
++                why = "止まったため増やす";
++            }
++            sys->pool.last_up = now;
++            sys->pool.good_since = now;
++        }
++        else if (can_grow && level_s < eff_s * 0.5 && dl > 0.
++              && dl < 2. * rate
++              && now - sys->pool.last_up >= POOL_UP_INTERVAL)
++        {   /* Network barely keeps up and the pool is draining: grow */
++            sys->pool.target_s *= 1.5;
++            sys->pool.last_up = now;
++            sys->pool.good_since = now;
++            why = "回線が遅く減ってきたため増やす";
++        }
++        else if (dl > 5. * rate && level_s >= eff_s * 0.9
++              && sys->pool.target_s > sys->pool.min_s)
++        {   /* Fast network and full pool: shrink slowly, not below min */
++            if (now - sys->pool.good_since >= POOL_DOWN_INTERVAL
++             && now - sys->pool.last_down >= POOL_DOWN_INTERVAL)
++            {
++                sys->pool.target_s *= 0.8;
++                sys->pool.last_down = now;
++                sys->pool.good_since = now;
++                why = "回線が速く余裕があるため減らす";
++            }
++        }
++        else
++            sys->pool.good_since = now;
++
++        if (sys->pool.target_s > POOL_TARGET_MAX)
++            sys->pool.target_s = POOL_TARGET_MAX;
++        if (sys->pool.target_s < sys->pool.min_s)
++            sys->pool.target_s = sys->pool.min_s;
++        eff_s = sys->pool.target_s > cap_s ? cap_s : sys->pool.target_s;
++
++        if (why != NULL && sys->pool.target_s != old)
++        {
++            msg_Dbg(stream, "prefetch pool: target %.0f s -> %.0f s "
++                    "(level %.0f s, net %.1f Mbps, media %.1f Mbps)",
++                    old, sys->pool.target_s, level_s,
++                    dl * 8e-6, rate * 8e-6);
++            PoolLog(stream, "★目標 %.0f秒 → %.0f秒（%s／貯まり %.0f秒、"
++                    "回線 %.1fMbps、動画 %.1fMbps、上限 %.0f秒分）",
++                    old, sys->pool.target_s, why, level_s,
++                    dl * 8e-6, rate * 8e-6, cap_s);
++        }
++    }
++    sys->pool.stalled = false;
++
++    if (now - sys->pool.last_log >= POOL_LOG_INTERVAL)
++    {
++        const char *state = paused ? "（一時停止中）"
++                          : sys->eof ? "（最後まで読み込み済み）" : "";
++        if (!known)
++            PoolLog(stream, "貯まり %zuKB（動画の速度を測定中）  "
++                    "回線 %.1fMbps%s", unread >> 10, dl * 8e-6, state);
++        else if (sys->pool.enabled)
++            PoolLog(stream, "貯まり %.0f/%.0f秒（%.1fMB）  回線 %.1fMbps  "
++                    "動画 %.1fMbps%s", level_s, eff_s,
++                    unread / 1048576., dl * 8e-6, rate * 8e-6, state);
++        else
++            PoolLog(stream, "貯まり %.0f秒（%.1fMB）  回線 %.1fMbps  "
++                    "動画 %.1fMbps%s", level_s, unread / 1048576.,
++                    dl * 8e-6, rate * 8e-6, state);
++        if (known)
++            msg_Dbg(stream, "prefetch pool: level %.0f/%.0f s (%zu KiB), "
++                    "net %.1f Mbps, media %.1f Mbps",
++                    level_s, eff_s, unread >> 10,
++                    dl * 8e-6, rate * 8e-6);
++        sys->pool.last_log = now;
++    }
++}
++
+ static int ThreadSeek(stream_t *stream, uint64_t seek_offset)
+ {
+     stream_sys_t *sys = stream->p_sys;
+@@ -120,19 +488,32 @@ static void *Thread(void *data)
+     vlc_interrupt_set(sys->interrupt);
+ 
+     vlc_mutex_lock(&sys->lock);
++    sys->pool.last_tick = sys->pool.last_log = mdate();
++    sys->pool.good_since = sys->pool.last_tick;
++
+     while (!vlc_killed())
+     {
++        PoolTick(stream, sys->paused);
++
+         if (sys->paused != paused)
+         {   /* Update pause state */
+             msg_Dbg(stream, paused ? "resuming" : "pausing");
+             paused = sys->paused;
+-            ThreadControl(stream, STREAM_SET_PAUSE_STATE, paused);
++            PoolLog(stream, paused ? "一時停止" : "再生再開");
++            /* With the adaptive pool, keep filling while paused:
++             * the upstream is not paused. */
++            if (!sys->pool.enabled)
++                ThreadControl(stream, STREAM_SET_PAUSE_STATE, paused);
+             continue;
+         }
+ 
+-        if (paused || sys->error)
++        if ((paused && !sys->pool.enabled) || sys->error)
+         {   /* Wait for not paused and not failed */
+-            vlc_cond_wait(&sys->wait_space, &sys->lock);
++            if (sys->pool.enabled)
++                vlc_cond_timedwait(&sys->wait_space, &sys->lock,
++                                   mdate() + POOL_TICK);
++            else
++                vlc_cond_wait(&sys->wait_space, &sys->lock);
+             continue;
+         }
+ 
+@@ -195,6 +576,26 @@ static void *Thread(void *data)
+             continue;
+         }
+ 
++        if (sys->pool.enabled)
++        {   /* Adaptive pool: only read ahead up to the current target,
++             * with some hysteresis to avoid tiny reads. */
++            size_t unread = PoolUnread(sys);
++            size_t target = PoolTargetBytes(sys);
++            size_t resume = target - target / 10;
++
++            if (unread >= target)
++                sys->pool.filling = false;
++            else if (unread < resume)
++                sys->pool.filling = true;
++
++            if (!sys->pool.filling)
++            {
++                vlc_cond_timedwait(&sys->wait_space, &sys->lock,
++                                   mdate() + POOL_TICK);
++                continue;
++            }
++        }
++
+         assert(sys->buffer_size >= sys->buffer_length);
+ 
+         size_t len = sys->buffer_size - sys->buffer_length;
+@@ -202,7 +603,11 @@ static void *Thread(void *data)
+         {   /* Buffer is full */
+             if (history == 0)
+             {   /* Wait for data to be read */
+-                vlc_cond_wait(&sys->wait_space, &sys->lock);
++                if (sys->pool.enabled)
++                    vlc_cond_timedwait(&sys->wait_space, &sys->lock,
++                                       mdate() + POOL_TICK);
++                else
++                    vlc_cond_wait(&sys->wait_space, &sys->lock);
+                 continue;
+             }
+ 
+@@ -237,6 +642,7 @@ static void *Thread(void *data)
+         {
+             assert(len > 0);
+             msg_Dbg(stream, "end of stream");
++            PoolLog(stream, "ファイルの最後まで読み込みました");
+             sys->eof = true;
+         }
+ 
+@@ -259,6 +665,21 @@ static int Seek(stream_t *stream, uint64_t offset)
+     stream_sys_t *sys = stream->p_sys;
+ 
+     vlc_mutex_lock(&sys->lock);
++    uint64_t jump = offset > sys->stream_offset ? offset - sys->stream_offset
++                                                : sys->stream_offset - offset;
++    if (jump > POOL_JUMP)
++        /* the user moved: do not measure the media rate for a while */
++        sys->pool.seek_time = mdate();
++    if (offset < sys->buffer_offset
++     || offset > sys->buffer_offset + sys->buffer_length)
++    {   /* outside of the pool */
++        sys->pool.seek_time = mdate();
++        if (sys->size != (uint64_t)-1 && sys->size > 0)
++            PoolLog(stream, "早送り・巻き戻し（先読みの外：%.0f%%の位置）",
++                    offset * 100. / sys->size);
++        else
++            PoolLog(stream, "早送り・巻き戻し（先読みの外）");
++    }
+     sys->stream_offset = offset;
+     sys->error = false;
+     vlc_cond_signal(&sys->wait_space);
+@@ -309,11 +730,41 @@ static ssize_t Read(stream_t *stream, void *buf, size_t buflen)
+             return 0;
+         }
+ 
++        if (!sys->paused)
++            sys->pool.stalled = true; /* the pool ran dry */
++        if (sys->pool.stall_start == 0)
++        {
++            sys->pool.stall_start = mdate();
++            sys->pool.stall_in_grace =
++                sys->pool.stall_start - sys->pool.seek_time < POOL_SEEK_GRACE;
++            if (!sys->pool.stall_in_grace)
++                PoolLog(stream, "■停止開始（先読みが空になりました）");
++        }
++
+         vlc_interrupt_forward_start(sys->interrupt, data);
+         vlc_cond_wait(&sys->wait_data, &sys->lock);
+         vlc_interrupt_forward_stop(data);
+     }
+ 
++    if (sys->pool.stall_start != 0)
++    {   /* data arrived again after waiting */
++        mtime_t waited = mdate() - sys->pool.stall_start;
++        if (waited >= POOL_STALL_LOG_MIN)
++        {
++            if (sys->pool.stall_in_grace)
++                PoolLog(stream, "読み込み待ち %.1f秒（開始・早送り直後）",
++                        waited / (double)CLOCK_FREQ);
++        }
++        if (!sys->pool.stall_in_grace)
++        {   /* "■停止開始" was written: always close it */
++            sys->pool.stalls++;
++            sys->pool.stall_total += waited;
++            PoolLog(stream, "□再開（%.1f秒止まっていました）",
++                    waited / (double)CLOCK_FREQ);
++        }
++        sys->pool.stall_start = 0;
++    }
++
+     offset = sys->stream_offset % sys->buffer_size;
+     if (copy > buflen)
+         copy = buflen;
+@@ -323,6 +774,7 @@ static ssize_t Read(stream_t *stream, void *buf, size_t buflen)
+ 
+     memcpy(buf, sys->buffer + offset, copy);
+     sys->stream_offset += copy;
++    sys->pool.consumed += copy;
+     vlc_cond_signal(&sys->wait_space);
+     vlc_mutex_unlock(&sys->lock);
+     return copy;
+@@ -449,6 +901,16 @@ static int Open(vlc_object_t *obj)
+     sys->read_size = var_InheritInteger(obj, "prefetch-read-size");
+     sys->seek_threshold = var_InheritInteger(obj, "prefetch-seek-threshold");
+ 
++    memset(&sys->pool, 0, sizeof (sys->pool));
++    sys->pool.enabled = var_InheritBool(obj, "prefetch-adaptive");
++    sys->pool.target_s = var_InheritInteger(obj, "prefetch-target-init");
++    sys->pool.min_s = var_InheritInteger(obj, "prefetch-target-min");
++    if (sys->pool.target_s < sys->pool.min_s)
++        sys->pool.target_s = sys->pool.min_s;
++    sys->pool.filling = true;
++    sys->pool.seek_time = mdate(); /* start-up counts as a seek */
++    sys->pool.open_time = sys->pool.seek_time;
++
+     uint64_t size = stream_Size(stream->p_source);
+     if (size > 0)
+     {   /* No point allocating a buffer larger than the source stream */
+@@ -474,17 +936,28 @@ static int Open(vlc_object_t *obj)
+ 
+     stream->p_sys = sys;
+ 
++    char *logdir = var_InheritString(stream, "prefetch-log-dir");
++    if (logdir != NULL)
++    {
++        if (logdir[0] != '\0')
++            PoolLogOpen(stream, logdir);
++        free(logdir);
++    }
++
+     if (vlc_clone(&sys->thread, Thread, stream, VLC_THREAD_PRIORITY_LOW))
+     {
+         vlc_cond_destroy(&sys->wait_space);
+         vlc_cond_destroy(&sys->wait_data);
+         vlc_mutex_destroy(&sys->lock);
+         vlc_interrupt_destroy(sys->interrupt);
++        if (sys->pool.log != NULL)
++            fclose(sys->pool.log);
+         goto error;
+     }
+ 
+-    msg_Dbg(stream, "using %zu bytes buffer, %zu bytes read",
+-            sys->buffer_size, sys->read_size);
++    msg_Dbg(stream, "using %zu bytes buffer, %zu bytes read%s",
++            sys->buffer_size, sys->read_size,
++            sys->pool.enabled ? ", adaptive pool" : "");
+     stream->pf_read = Read;
+     stream->pf_readdir = ReadDir;
+     stream->pf_control = Control;
+@@ -513,6 +986,17 @@ static void Close (vlc_object_t *obj)
+ 
+     vlc_join(sys->thread, NULL);
+     vlc_interrupt_destroy(sys->interrupt);
++
++    if (sys->pool.log != NULL)
++    {
++        mtime_t total = mdate() - sys->pool.open_time;
++        PoolLog(stream, "=== 終了：再生していた時間 約%"PRId64"分%02"PRId64"秒、"
++                "停止 %u回（合計 %.1f秒）、最後の目標 %.0f秒 ===",
++                total / CLOCK_FREQ / 60, (total / CLOCK_FREQ) % 60,
++                sys->pool.stalls, sys->pool.stall_total / (double)CLOCK_FREQ,
++                sys->pool.target_s);
++        fclose(sys->pool.log);
++    }
+     vlc_cond_destroy(&sys->wait_space);
+     vlc_cond_destroy(&sys->wait_data);
+     vlc_mutex_destroy(&sys->lock);
+@@ -539,4 +1023,15 @@ vlc_module_begin()
+     add_integer("prefetch-seek-threshold", 1 << 14, N_("Seek threshold"),
+                 N_("Prefetch forward seek threshold (bytes)"), true)
+         change_integer_range(0, UINT64_C(1) << 60)
++    /* Stick Player: adaptive prefetch pool */
++    add_bool("prefetch-adaptive", false, N_("Adaptive prefetch pool"),
++             N_("Adjust the read-ahead amount to the network speed"), true)
++    add_integer("prefetch-target-init", 60, N_("Initial read-ahead (s)"),
++                N_("Initial read-ahead target in seconds"), true)
++        change_integer_range(1, 3600)
++    add_integer("prefetch-target-min", 60, N_("Minimum read-ahead (s)"),
++                N_("Minimum read-ahead target in seconds"), true)
++        change_integer_range(1, 3600)
++    add_string("prefetch-log-dir", NULL, N_("Log folder"),
++               N_("Write a read-ahead log file to this folder"), true)
+ vlc_module_end()

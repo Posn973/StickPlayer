@@ -1,0 +1,469 @@
+--- a/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
++++ b/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
+@@ -290,6 +290,61 @@
+         return ret
+     }
+ 
++    // Stick Player: 診断ログの保存先（Download/StickPlayer。書けなければアプリ専用フォルダ）
++    private var stickLogDirCache: String? = null
++
++    fun stickLogDir(context: Context): String? {
++        stickLogDirCache?.let { return it }
++        val candidates = listOfNotNull(
++            File(android.os.Environment.getExternalStoragePublicDirectory(
++                android.os.Environment.DIRECTORY_DOWNLOADS), "StickPlayer"),
++            context.getExternalFilesDir("logs"))
++        for (dir in candidates) {
++            try {
++                dir.mkdirs()
++                val probe = File(dir, "probe.tmp")
++                probe.writeText("ok")
++                probe.delete()
++                stickLogDirCache = dir.absolutePath
++                Log.i(TAG, "Stick Player log folder: ${dir.absolutePath}")
++                return stickLogDirCache
++            } catch (e: Exception) {
++                Log.w(TAG, "Stick Player: cannot write logs to ${dir.absolutePath}", e)
++            }
++        }
++        return null
++    }
++
++    // Stick Player: アプリ専用フォルダのログを Download/StickPlayer へ書き出す（MediaStore 経由）
++    // 書き出したログはアプリ専用フォルダから消す。戻り値は書き出した件数
++    fun stickExportLogs(context: Context): Int {
++        val src = context.getExternalFilesDir("logs") ?: return 0
++        val files = src.listFiles { f ->
++                (f.name.startsWith("prefetch_") || f.name.startsWith("player_")) && f.name.endsWith(".txt") }
++            ?.sortedBy { it.name } ?: return 0
++        var count = 0
++        for (f in files) {
++            try {
++                val values = android.content.ContentValues().apply {
++                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, f.name)
++                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
++                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
++                        android.os.Environment.DIRECTORY_DOWNLOADS + "/StickPlayer")
++                }
++                val uri = context.contentResolver.insert(
++                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: continue
++                context.contentResolver.openOutputStream(uri)?.use { out ->
++                    f.inputStream().use { it.copyTo(out) }
++                } ?: continue
++                f.delete()
++                count++
++            } catch (e: Exception) {
++                Log.w(TAG, "Stick Player: cannot export ${f.name}", e)
++            }
++        }
++        return count
++    }
++
+     fun setMediaOptions(media: IMedia, context: Context, flags: Int, hasRenderer: Boolean) {
+         val noHardwareAcceleration = flags and MediaWrapper.MEDIA_NO_HWACCEL != 0
+         val noVideo = flags and MediaWrapper.MEDIA_VIDEO == 0
+@@ -320,6 +375,21 @@
+         // Stick Player: 念のため HW の設定後にももう一度指定（後に指定した値が優先される）
+         if (stickNetworkCaching > 0) media.addOption(":network-caching=$stickNetworkCaching")
+ 
++        // Stick Player: 先読みプール（通信速度に合わせて先読み量を自動で増減する）
++        // 設定画面の「先読みプールの上限（MB）」が 0 のときは使わない（VLC 標準の動き）
++        val stickPoolMb = (prefs.getString("prefetch_pool_mb", "128") ?: "128")
++            .trim().toIntOrNull()?.coerceIn(0, 512) ?: 128
++        if (stickPoolMb > 0) {
++            media.addOption(":prefetch-adaptive")
++            media.addOption(":prefetch-buffer-size=${stickPoolMb * 1024}")
++            media.addOption(":prefetch-read-size=1048576")
++        }
++
++        // Stick Player: 先読みの診断ログ（Download/StickPlayer に再生ごとに1ファイル）
++        if (prefs.getBoolean("prefetch_log", false)) {
++            stickLogDir(context)?.let { media.addOption(":prefetch-log-dir=$it") }
++        }
++
+         if (noVideo) media.addOption(":no-video")
+         if (paused) media.addOption(":start-paused")
+         if (!prefs.getBoolean(KEY_SUBTITLES_AUTOLOAD, true)) media.addOption(":sub-language=none")
+--- a/application/vlc-android/res/xml/preferences_adv.xml
++++ b/application/vlc-android/res/xml/preferences_adv.xml
+@@ -18,6 +18,26 @@
+             android:summary="@string/network_caching_summary"
+             android:title="@string/network_caching"/>
+ 
++    <EditTextPreference
++            android:defaultValue="128"
++            android:key="prefetch_pool_mb"
++            android:maxLength="3"
++            android:summary="@string/prefetch_pool_summary"
++            android:title="@string/prefetch_pool"/>
++
++    <CheckBoxPreference
++            app:singleLineTitle="false"
++            android:defaultValue="false"
++            android:key="prefetch_log"
++            android:summary="@string/prefetch_log_summary"
++            android:title="@string/prefetch_log"/>
++
++    <Preference
++            app:singleLineTitle="false"
++            android:key="prefetch_log_export"
++            android:summary="@string/prefetch_log_export_summary"
++            android:title="@string/prefetch_log_export"/>
++
+     <CheckBoxPreference
+             app:singleLineTitle="false"
+             android:defaultValue="true"
+--- a/application/television/src/main/java/org/videolan/television/ui/preferences/PreferencesAdvanced.kt
++++ b/application/television/src/main/java/org/videolan/television/ui/preferences/PreferencesAdvanced.kt
+@@ -155,6 +155,20 @@
+         val ctx = activity
+         if (preference.key == null || ctx == null) return false
+         when (preference.key) {
++            "prefetch_log_export" -> {
++                // Stick Player: 診断ログを Download/StickPlayer へ書き出す
++                val appCtx = ctx.applicationContext
++                launch {
++                    val n = withContext(Dispatchers.IO) {
++                        org.videolan.resources.VLCOptions.stickExportLogs(appCtx)
++                    }
++                    Toast.makeText(appCtx,
++                        if (n > 0) appCtx.getString(R.string.prefetch_log_exported, n)
++                        else appCtx.getString(R.string.prefetch_log_export_none),
++                        Toast.LENGTH_LONG).show()
++                }
++                return true
++            }
+             "debug_logs" -> {
+                 val intent = Intent(ctx, DebugLogActivity::class.java)
+                 startActivity(intent)
+--- a/application/vlc-android/src/org/videolan/vlc/gui/preferences/PreferencesAdvanced.kt
++++ b/application/vlc-android/src/org/videolan/vlc/gui/preferences/PreferencesAdvanced.kt
+@@ -227,6 +227,20 @@
+         if (preference.key == null)
+             return false
+         when (preference.key) {
++            "prefetch_log_export" -> {
++                // Stick Player: 診断ログを Download/StickPlayer へ書き出す
++                val appCtx = requireContext().applicationContext
++                lifecycleScope.launch {
++                    val n = withContext(Dispatchers.IO) {
++                        org.videolan.resources.VLCOptions.stickExportLogs(appCtx)
++                    }
++                    Toast.makeText(appCtx,
++                        if (n > 0) appCtx.getString(R.string.prefetch_log_exported, n)
++                        else appCtx.getString(R.string.prefetch_log_export_none),
++                        Toast.LENGTH_LONG).show()
++                }
++                return true
++            }
+             "debug_logs" -> {
+                 val intent = Intent(requireContext(), DebugLogActivity::class.java)
+                 startActivity(intent)
+--- a/application/vlc-android/src/org/videolan/vlc/media/PlayerController.kt
++++ b/application/vlc-android/src/org/videolan/vlc/media/PlayerController.kt
+@@ -78,6 +78,7 @@
+ 
+     private var mediaplayerEventListener: MediaPlayerEventListener? = null
+     internal suspend fun startPlayback(media: IMedia, listener: MediaPlayerEventListener, time: Long) {
++        StickPlaybackLog.start(context, media) // Stick Player: 再生の診断ログ
+         mediaplayerEventListener = listener
+         resetPlaybackState(time, media.duration)
+         mediaplayer.setEventListener(null)
+@@ -201,6 +202,7 @@
+     }
+ 
+     fun release(player: MediaPlayer = mediaplayer) {
++        StickPlaybackLog.stop("プレーヤー終了") // Stick Player: 再生の診断ログ
+         player.setEventListener(null)
+         if (isVideoPlaying()) player.vlcVout.detachViews()
+         releaseMedia()
+@@ -341,6 +343,7 @@
+ 
+                 }
+             }
++            StickPlaybackLog.onEvent(event) // Stick Player: 再生の診断ログ
+             mediaplayerEventListener?.onEvent(event)
+         }
+     }
+--- a/application/resources/src/main/res/values/strings.xml
++++ b/application/resources/src/main/res/values/strings.xml
+@@ -1456,4 +1456,12 @@
+     <string name="feedback_email_warning_try_anyway">Try anyway</string>
+     <string name="forum_url" translatable="false">https://forum.videolan.org/viewforum.php?f=35</string>
+     <string name="doc_url" translatable="false">https://docs.videolan.me/vlc-user/android/</string>
++    <string name="prefetch_pool">Read-ahead pool limit (MB)</string>
++    <string name="prefetch_pool_summary">Memory used to read network media ahead. The amount read ahead is adjusted automatically to the network speed (20 s to 60 s or more).\nSet to 0 to disable. Default: 128</string>
++    <string name="prefetch_log">Save read-ahead diagnostic log</string>
++    <string name="prefetch_log_summary">Writes one log file per playback to the Download/StickPlayer folder (the newest 20 are kept)</string>
++    <string name="prefetch_log_export">Export diagnostic logs to Download</string>
++    <string name="prefetch_log_export_summary">If the logs could not be saved to Download, copies them from the app folder to Download/StickPlayer</string>
++    <string name="prefetch_log_exported">Exported %d log files to Download/StickPlayer</string>
++    <string name="prefetch_log_export_none">No logs to export (check the Download/StickPlayer folder)</string>
+ </resources>
+--- a/application/resources/src/main/res/values-ja/strings.xml
++++ b/application/resources/src/main/res/values-ja/strings.xml
+@@ -1419,4 +1419,12 @@
+     <string name="feedback_email_warning_explanation">フィードバックを簡単に共有する方法は %1$s 機能を利用することです。\nこれを行うためには、設定でリモートアクセスを有効化し、指示に従ってメニュににある %2$s エントリを選択してください。</string>
+     <string name="feedback_email_warning_remote_action">設定を開く</string>
+     <string name="feedback_email_warning_try_anyway">とにかく実施する</string>
++    <string name="prefetch_pool">先読みプールの上限（MB）</string>
++    <string name="prefetch_pool_summary">ネットワーク上の動画を先読みしておくメモリの上限です。先読みする量は、通信速度に合わせて自動で増減します（20秒〜60秒以上）。\n0で無効（VLC標準の動き）。初期値は128</string>
++    <string name="prefetch_log">先読みの診断ログを保存</string>
++    <string name="prefetch_log_summary">再生ごとにログファイルを Download/StickPlayer フォルダに保存します（新しい20件を残します）</string>
++    <string name="prefetch_log_export">診断ログを Download に書き出す</string>
++    <string name="prefetch_log_export_summary">Download に保存できなかったログを、アプリ専用フォルダから Download/StickPlayer にコピーします（LocalSend などで送れるようになります）</string>
++    <string name="prefetch_log_exported">%d 件のログを Download/StickPlayer に書き出しました</string>
++    <string name="prefetch_log_export_none">書き出すログはありません（Download/StickPlayer を確認してください）</string>
+     </resources>
+--- /dev/null
++++ b/application/vlc-android/src/org/videolan/vlc/media/StickPlaybackLog.kt
+@@ -0,0 +1,249 @@
++package org.videolan.vlc.media
++
++import android.content.Context
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import org.videolan.libvlc.Media
++import org.videolan.libvlc.MediaPlayer
++import org.videolan.libvlc.interfaces.IMedia
++import org.videolan.resources.VLCOptions
++import org.videolan.tools.Settings
++import org.videolan.vlc.getAllTracks
++import java.io.File
++import java.io.Writer
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++/**
++ * Stick Player: 再生の診断ログ（映像のコマ数とプレーヤーの状態）
++ *
++ * 設定「先読みの診断ログを保存」がオンの時だけ、先読みログと同じフォルダ（Download/StickPlayer）に
++ * player_日付_時刻_ファイル名.txt を作る（新しい20件を残す）。
++ * 5秒ごとに、表示したコマ・デコードしたコマ・捨てたコマ、音声、受信速度、データの乱れを記録し、
++ * 「映像だけ止まって音声は続いている」状態を見つけたら ★ を付けて記録する。
++ */
++object StickPlaybackLog {
++    private const val TAG = "StickPlaybackLog"
++    private const val KEEP = 20
++    private const val INTERVAL_MS = 5000L
++    private const val WAIT_LOG_MIN_MS = 300L
++
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private var writer: Writer? = null
++    private var job: Job? = null
++    private var media: IMedia? = null
++    private var last: IMedia.Stats? = null
++    private var lastTickMs = 0L
++    private var startMs = 0L
++    private var tracksLogged = false
++    private var paused = false
++    private var bufferingSinceMs = 0L
++    private var bufferingSinceText = ""
++    private var videoFrozen = false
++    private var frozenSinceMs = 0L
++
++    // 終了時のまとめ
++    private var waits = 0
++    private var waitMs = 0L
++    private var freezes = 0
++    private var freezeMs = 0L
++    private var lostTotal = 0L
++
++    private fun clock(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
++
++    @Synchronized
++    private fun log(text: String) {
++        val w = writer ?: return
++        try {
++            w.write("${clock()}  $text\n")
++            w.flush()
++        } catch (e: Exception) {
++            Log.w(TAG, "cannot write log", e)
++        }
++    }
++
++    /** 再生を始めた時に呼ぶ（PlayerController.startPlayback） */
++    @Synchronized
++    fun start(context: Context, m: IMedia) {
++        stop("次の動画を開始")
++        try {
++            if (!Settings.getInstance(context).getBoolean("prefetch_log", false)) return
++            val dir = VLCOptions.stickLogDir(context) ?: return
++            rotate(File(dir))
++            val uri = m.uri
++            val name = (uri?.lastPathSegment ?: "unknown")
++                .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").take(80)
++            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
++            writer = File(dir, "player_${stamp}_$name.txt").bufferedWriter()
++
++            media = m
++            last = null
++            startMs = System.currentTimeMillis()
++            lastTickMs = startMs
++            tracksLogged = false
++            paused = false
++            bufferingSinceMs = 0L
++            videoFrozen = false
++            waits = 0; waitMs = 0L; freezes = 0; freezeMs = 0L; lostTotal = 0L
++
++            log("=== Stick Player 再生ログ ${SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.US).format(Date())} ===")
++            log("ファイル：$name")
++            log("場所：${uri?.scheme ?: "?"}://${uri?.host ?: ""}")
++            job = scope.launch {
++                while (isActive) {
++                    delay(INTERVAL_MS)
++                    tick()
++                }
++            }
++        } catch (e: Exception) {
++            Log.w(TAG, "cannot start log", e)
++            writer = null
++            media = null
++        }
++    }
++
++    /** プレーヤーの出来事（PlayerController の eventActor から） */
++    @Synchronized
++    fun onEvent(event: MediaPlayer.Event) {
++        if (writer == null) return
++        when (event.type) {
++            MediaPlayer.Event.Playing -> {
++                log(if (paused) "▶再生再開" else "▶再生開始")
++                paused = false
++            }
++            MediaPlayer.Event.Paused -> {
++                paused = true
++                log("‖一時停止")
++            }
++            MediaPlayer.Event.Buffering -> onBuffering(event.buffering)
++            MediaPlayer.Event.Vout -> log("映像の出力：${event.voutCount}")
++            MediaPlayer.Event.EncounteredError -> {
++                log("✖再生エラーが発生しました")
++                stop("エラー")
++            }
++            MediaPlayer.Event.EndReached -> stop("最後まで再生しました")
++            MediaPlayer.Event.Stopped -> stop("停止しました")
++            else -> {}
++        }
++    }
++
++    private fun onBuffering(percent: Float) {
++        val nowMs = System.currentTimeMillis()
++        if (percent < 100f) {
++            if (bufferingSinceMs == 0L) {
++                bufferingSinceMs = nowMs
++                bufferingSinceText = clock()
++            }
++        } else if (bufferingSinceMs != 0L) {
++            val ms = nowMs - bufferingSinceMs
++            bufferingSinceMs = 0L
++            if (ms >= WAIT_LOG_MIN_MS) {
++                waits++
++                waitMs += ms
++                log(String.format(Locale.US, "⏳再生待ち（読み込み）%.1f秒（%s から）",
++                    ms / 1000.0, bufferingSinceText))
++            }
++        }
++    }
++
++    @Synchronized
++    private fun tick() {
++        val m = media ?: return
++        val stats = try { (m as? Media)?.stats } catch (e: Exception) { null } ?: return
++        if (!tracksLogged) logTracks(m)
++
++        val nowMs = System.currentTimeMillis()
++        val dt = (nowMs - lastTickMs).coerceAtLeast(1L) / 1000.0
++        lastTickMs = nowMs
++        val prev = last
++        last = stats
++        if (prev == null) return
++
++        val dDecoded = stats.decodedVideo.toLong() - prev.decodedVideo.toLong()
++        val dShown = stats.displayedPictures.toLong() - prev.displayedPictures.toLong()
++        val dLost = stats.lostPictures.toLong() - prev.lostPictures.toLong()
++        val dAudio = stats.playedAbuffers.toLong() - prev.playedAbuffers.toLong()
++        val dAudioLost = stats.lostAbuffers.toLong() - prev.lostAbuffers.toLong()
++        val dCorrupt = stats.demuxCorrupted.toLong() - prev.demuxCorrupted.toLong()
++        val dDisc = stats.demuxDiscontinuity.toLong() - prev.demuxDiscontinuity.toLong()
++        val dRead = stats.readBytes.toLong() - prev.readBytes.toLong()
++        if (dLost > 0) lostTotal += dLost
++
++        val line = StringBuilder(String.format(Locale.US,
++            "映像 表示 %.1fコマ/秒（デコード %d、捨て %d）  音声 %d（捨て %d）  受信 %.1fMbps",
++            dShown / dt, dDecoded, dLost, dAudio, dAudioLost, dRead * 8 / dt / 1_000_000))
++        if (dCorrupt > 0) line.append("  データの乱れ ").append(dCorrupt)
++        if (dDisc > 0) line.append("  途切れ ").append(dDisc)
++        if (paused) line.append("（一時停止中）")
++        if (bufferingSinceMs != 0L) line.append("（読み込み中）")
++        log(line.toString())
++
++        // 映像だけ止まって、音声は続いているか
++        val frozenNow = !paused && bufferingSinceMs == 0L && dAudio > 0 && dShown == 0L
++        if (frozenNow && !videoFrozen) {
++            videoFrozen = true
++            frozenSinceMs = nowMs - (dt * 1000).toLong()
++            log("★映像が止まっています（音声は再生中）")
++        } else if (videoFrozen && dShown > 0) {
++            videoFrozen = false
++            val ms = nowMs - frozenSinceMs
++            freezes++
++            freezeMs += ms
++            log(String.format(Locale.US, "☆映像が戻りました（約%.0f秒止まっていました）", ms / 1000.0))
++        }
++        if (!paused && dLost >= 5 && dLost * 4 >= dDecoded) {
++            log("★映像の処理が追いついていません（5秒で $dLost コマ捨て）")
++        }
++    }
++
++    private fun logTracks(m: IMedia) {
++        val tracks = try { m.getAllTracks() } catch (e: Exception) { return }
++        if (tracks.isEmpty()) return
++        tracksLogged = true
++        for (t in tracks) {
++            when (t) {
++                is IMedia.VideoTrack -> {
++                    val fps = if (t.frameRateDen > 0)
++                        String.format(Locale.US, " %.3ffps", t.frameRateNum.toDouble() / t.frameRateDen) else ""
++                    log("映像トラック：${t.codec} ${t.width}x${t.height}$fps")
++                }
++                is IMedia.AudioTrack -> log("音声トラック：${t.codec} ${t.channels}ch ${t.rate}Hz")
++                else -> {}
++            }
++        }
++    }
++
++    /** 再生の終わり・プレーヤーの終了時に呼ぶ */
++    @Synchronized
++    fun stop(reason: String) {
++        val w = writer ?: return
++        job?.cancel()
++        job = null
++        if (videoFrozen) {
++            freezes++
++            freezeMs += System.currentTimeMillis() - frozenSinceMs
++            videoFrozen = false
++        }
++        val total = (System.currentTimeMillis() - startMs) / 1000
++        log(String.format(Locale.US,
++            "=== 終了（%s）：約%d分%02d秒、再生待ち %d回（合計 %.1f秒）、映像だけ止まった %d回（合計 約%.0f秒）、捨てたコマ 合計 %d ===",
++            reason, total / 60, total % 60, waits, waitMs / 1000.0, freezes, freezeMs / 1000.0, lostTotal))
++        try { w.close() } catch (e: Exception) {}
++        writer = null
++        media = null
++        last = null
++    }
++
++    private fun rotate(dir: File) {
++        val files = dir.listFiles { f -> f.name.startsWith("player_") && f.name.endsWith(".txt") }
++            ?.sortedBy { it.name } ?: return
++        if (files.size >= KEEP) files.take(files.size - KEEP + 1).forEach { it.delete() }
++    }
++}

@@ -1,0 +1,45 @@
+--- a/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
++++ b/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
+@@ -303,6 +303,11 @@
+             } catch (ignored: NumberFormatException) {}
+ 
+         }
++        // Stick Player: HWデコードでも設定画面のネットワークキャッシュを使う
++        // （先に指定しておくと、libvlcjni の 1500ms 固定が使われなくなる）
++        val stickNetworkCaching = prefs.getInt(KEY_NETWORK_CACHING_VALUE, 0).coerceIn(0, 60000)
++        if (stickNetworkCaching > 0) media.addOption(":network-caching=$stickNetworkCaching")
++
+         if (hardwareAcceleration == HW_ACCELERATION_DISABLED)
+             media.setHWDecoderEnabled(false, false)
+         else if (hardwareAcceleration == HW_ACCELERATION_FULL || hardwareAcceleration == HW_ACCELERATION_DECODING) {
+@@ -312,6 +317,8 @@
+                 media.addOption(":no-omxil-dr")
+             }
+         } /* else automatic: use default options */
++        // Stick Player: 念のため HW の設定後にももう一度指定（後に指定した値が優先される）
++        if (stickNetworkCaching > 0) media.addOption(":network-caching=$stickNetworkCaching")
+ 
+         if (noVideo) media.addOption(":no-video")
+         if (paused) media.addOption(":start-paused")
+--- a/application/resources/src/main/res/values/strings.xml
++++ b/application/resources/src/main/res/values/strings.xml
+@@ -609,7 +609,7 @@
+     <string name="clear_history_message">You will lose your history, your current playlists and your progresses</string>
+     <string name="set_locale">Set locale</string>
+     <string name="network_caching">Network caching value</string>
+-    <string name="network_caching_summary">The amount of time to buffer network media (in ms) for software decoding\nSet to 0 to disable</string>
++    <string name="network_caching_summary">Time to buffer network media (in ms), for both software and hardware decoding.\nLarger values reduce stuttering but make playback start and seeking slower. Set to 0 to use the default</string>
+     <string name="resume_playback_title">Resume playback after a call</string>
+     <string name="resume_playback_summary">Stay in pause otherwise</string>
+     <string name="blurred_cover_background_title">Blurred cover background</string>
+--- a/application/resources/src/main/res/values-ja/strings.xml
++++ b/application/resources/src/main/res/values-ja/strings.xml
+@@ -581,7 +581,7 @@
+     <string name="clear_history_message">履歴、現在のプレイリストと進行状況を失います。</string>
+     <string name="set_locale">ロケールの設定</string>
+     <string name="network_caching">ネットワークキャッシュ値</string>
+-    <string name="network_caching_summary">ソフトウェアデコーディングのためのネットワークメディアのバッファーサイズをミリ秒単位で指定します。\n0を入力すると無効化します。</string>
++    <string name="network_caching_summary">ネットワーク上のメディアを先読みしておく時間をミリ秒単位で指定します（ソフトウェアデコード・ハードウェアデコードの両方で有効）。\n大きくすると途切れにくくなりますが、再生開始やシーク後の待ち時間が長くなります。0を入力すると既定値を使います。</string>
+     <string name="resume_playback_title">通話終了後に再生を再開</string>
+     <string name="resume_playback_summary">それ以外は一時停止</string>
+     <string name="blurred_cover_background_title">カバーの背景をぼやけさせる</string>

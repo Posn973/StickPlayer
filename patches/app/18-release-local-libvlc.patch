@@ -1,0 +1,42 @@
+--- a/application/vlc-android/build.gradle
++++ b/application/vlc-android/build.gradle
+@@ -158,10 +158,10 @@
+     devApi project(':medialibrary')
+     debugApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+     debugApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
+-    releaseApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+-    releaseApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
+-    signedReleaseApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+-    signedReleaseApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
++    releaseApi project(':libvlcjni:libvlc') // Stick Player: 改造した VLC 本体を使う
++    releaseApi project(':medialibrary')
++    signedReleaseApi project(':libvlcjni:libvlc') // Stick Player: 改造した VLC 本体を使う
++    signedReleaseApi project(':medialibrary')
+     api project(':application:tools')
+     api project(':application:resources')
+     api project(':application:mediadb')
+--- a/application/resources/build.gradle
++++ b/application/resources/build.gradle
+@@ -72,8 +72,8 @@
+     devApi project(':medialibrary')
+     debugApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+     debugApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
+-    releaseApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+-    releaseApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
++    releaseApi project(':libvlcjni:libvlc') // Stick Player: 改造した VLC 本体を使う
++    releaseApi project(':medialibrary')
+     vlcBundleApi "org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"
+     vlcBundleApi "org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"
+ 
+--- a/application/app/build.gradle
++++ b/application/app/build.gradle
+@@ -137,6 +137,9 @@
+     def abiCodes = ['armeabi-v7a': 5, 'arm64-v8a': 6, 'x86': 7, 'x86_64': 8]
+     lint {
+         abortOnError = false
++        // Stick Player: 手元の libvlcjni を使うと、Gradle 9 で release の lint（generateReleaseLintModel）が
++        // アセットのコピーとの依存関係でエラーになるため、公開用ビルドでは lint を行わない
++        checkReleaseBuilds = false
+         disable 'MissingTranslation', 'ExtraTranslation'
+     }
+     namespace = 'org.videolan.mobile.app'
